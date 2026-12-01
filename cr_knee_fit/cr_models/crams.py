@@ -26,6 +26,17 @@ from crams import (
 from crams import ELEMENT_NAMES as CRAMS_ELEMENT_NAMES
 from matplotlib.axes import Axes
 
+from cr_knee_fit.cr_models.pheno import (
+    ExpCutoff,
+    ExpCutoffConfig,
+    LognormalSourceMaxAcceleration,
+    LognormalSourceMaxAccelerationConfig,
+    PhenomenologicalModel,
+    SharedPowerLawSpectrum,
+    SpectralBreak,
+    SpectralBreakConfig,
+    omega2lg_sharpness,
+)
 from cr_knee_fit.cr_models.utils import Param, PopulationMetadata, get_frozen_scheme, sample_init
 from cr_knee_fit.elements import Element
 from cr_knee_fit.types_ import Packable
@@ -850,3 +861,101 @@ class CramsModel(Packable[CramsModelConfig]):
     @property
     def all_elements(self) -> list[Element]:
         return self.layout_info().all_elements
+
+    def _source_gamma(self, element_idx: int) -> float:
+        # slopes are specified for the first elements; the last slope applies to all the rest
+        slopes = self.injection.slopes
+        return float(slopes[min(element_idx, len(slopes) - 1)])
+
+    def high_energy_limit(self, R_match: float = 1e5) -> PhenomenologicalModel:
+        """
+        Approximate this model above all propagation features with a phenomenological model made of
+        power laws, with source spectrum features translated as-is.
+
+        Observed slope is alpha = gamma - 2 + (delta - ddelta): -2 converts momentum to energy
+        spectrum, and delta - ddelta is the high-rigidity diffusion slope. Each element is
+        normalized separately to match its own CRAMS flux at rigidity R_match (GV).
+        """
+        D_slope_high_energies = self.propagation.delta - self.propagation.ddelta
+
+        alphas: dict[Element, float] = {}
+        for i, element in enumerate(CRAMS_ELEMENTS):
+            abundance = float(self.injection.abundances[i])
+            if i > 1:
+                abundance *= self.nuclei_abundance_scale
+            if abundance > 0:
+                alphas[element] = self._source_gamma(i) - 2 + D_slope_high_energies
+
+        # SharedPowerLawSpectrum has a single index, so elements are grouped by slope;
+        # normalizations are set below
+        elements_by_alpha: dict[float, list[Element]] = {}
+        for element, alpha in alphas.items():
+            elements_by_alpha.setdefault(alpha, []).append(element)
+        base_spectra = [
+            SharedPowerLawSpectrum(lgI_per_element={el: 0.0 for el in elements}, alpha=alpha)
+            for alpha, elements in elements_by_alpha.items()
+        ]
+
+        breaks: list[SpectralBreak] = []
+        cutoff: ExpCutoff | LognormalSourceMaxAcceleration | None = None
+        cutoff_lower: ExpCutoff | None = None
+        for feature in self.injection.features:
+            match feature:
+                case InjectionBreak() as br:
+                    breaks.append(
+                        SpectralBreak(
+                            lg_break=float(np.log10(br.R_GV)),
+                            d_alpha=br.delta_slope,
+                            lg_sharpness=omega2lg_sharpness(br.omega),
+                            config=SpectralBreakConfig(
+                                is_softening=br.delta_slope >= 0,
+                                quantity="R",
+                            ),
+                        )
+                    )
+                case InjectionLognormalDist() as dist:
+                    if dist.is_lower:
+                        raise ValueError("Lower lognormal cutoff has no phenomenological analogue")
+                    if cutoff is not None:
+                        raise ValueError("Multiple upper cutoffs are not supported")
+                    cutoff = LognormalSourceMaxAcceleration(
+                        lg_cut=float(np.log10(dist.R_mean_GV)),
+                        sigma=dist.sigma,
+                        beta=dist.beta,
+                        config=LognormalSourceMaxAccelerationConfig(quantity="R"),
+                    )
+                case InjectionExpCutoff() as exp_cut:
+                    exp_cutoff = ExpCutoff(
+                        lg_cut=float(np.log10(exp_cut.R_cut_GV)),
+                        lg_sharpness=float(np.log10(exp_cut.Delta)),  # exp(-(R / R_cut)^Delta)
+                        config=ExpCutoffConfig(quantity="R"),
+                    )
+                    if exp_cut.is_lower:
+                        if cutoff_lower is not None:
+                            raise ValueError("Multiple lower cutoffs are not supported")
+                        cutoff_lower = exp_cutoff
+                    else:
+                        if cutoff is not None:
+                            raise ValueError("Multiple upper cutoffs are not supported")
+                        cutoff = exp_cutoff
+
+        asymptote = PhenomenologicalModel(
+            base_spectra=base_spectra,
+            breaks=breaks,
+            cutoff=cutoff,
+            cutoff_lower=cutoff_lower,
+            population_meta=copy.deepcopy(self.config.population_meta),
+        )
+
+        # each element is normalized to its own CRAMS flux at R_match
+        R = np.array([R_match])
+        for spectrum in asymptote.base_spectra:
+            for element in spectrum.lgI_per_element:
+                crams_flux = self.compute_spectrum(R, element, quantity="R")[0]
+                asymptote_flux = asymptote.compute_spectrum(R, element, quantity="R")[0]
+                if not (np.isfinite(crams_flux) and crams_flux > 0 and asymptote_flux > 0):
+                    raise ValueError(
+                        f"Can't normalize {element.name} asymptote at R = {R_match:.2e} GV"
+                    )
+                spectrum.lgI_per_element[element] += float(np.log10(crams_flux / asymptote_flux))
+        return asymptote

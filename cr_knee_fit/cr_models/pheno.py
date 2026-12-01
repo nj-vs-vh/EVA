@@ -338,7 +338,7 @@ class ExpCutoff(Packable[ExpCutoffConfig]):
 
 @dataclass
 class LognormalSourceMaxAccelerationConfig(AnyCutoffConfig):
-    fixed_beta: float | None = None
+    fixed_beta: float | None = 1.0
 
 
 @dataclass
@@ -356,7 +356,7 @@ class LognormalSourceMaxAcceleration(Packable[LognormalSourceMaxAccelerationConf
     config: LognormalSourceMaxAccelerationConfig
 
     def ndim(self) -> int:
-        return 2 if self.config.fixed_beta else 3
+        return 2 if self.config.fixed_beta is not None else 3
 
     def pack(self) -> np.ndarray:
         return np.array([self.lg_cut, self.sigma, self.beta][: self.size])
@@ -399,7 +399,7 @@ class LognormalSourceMaxAcceleration(Packable[LognormalSourceMaxAccelerationConf
 
     @property
     def beta_ln10(self) -> float:
-        return self.beta * np.log10(self.beta)
+        return self.beta * np.log(10)
 
     def compute(self, R: np.ndarray, Z: int, A: float, is_lower: bool) -> np.ndarray:
         lg_Q = np.log10(R / q2R_factor(Z, A, self.config.quantity))

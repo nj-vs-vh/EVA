@@ -85,8 +85,17 @@ class Packable[LayoutInfo](abc.ABC):
             return []
         longest_label = max(len(lbl) for lbl in labels)
         lines: list[str] = []
+
+        if self.errcov is not None:
+            errors = np.sqrt(np.diag(self.errcov))
+        else:
+            errors = None
+
         for i, (label, value) in enumerate(zip(labels, self.pack())):
-            lines.append(f"{i + 1: >3}. {label: >{longest_label + 1}} = {value:.3g}")
+            line = f"{i + 1: >3}. {label: >{longest_label + 1}} = {value:.3g}"
+            if errors is not None:
+                line += f" ± {errors[i]:.3g}"
+            lines.append(line)
         return lines
 
     def format_params(self) -> str:
